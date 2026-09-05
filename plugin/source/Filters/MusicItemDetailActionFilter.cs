@@ -268,17 +268,14 @@ public class MusicItemDetailActionFilter : IAsyncActionFilter, IAsyncResultFilte
 
             // (a1) /Audio/{id}/* — the audio fetch endpoints. Two flows:
             //
-            //   1. /Audio/{id}/universal with EnableRedirection=true
-            //      → web client EXPECTS a 302 redirect to a direct-stream URL.
-            //        Returning bytes directly here makes web's audio element
-            //        spin forever (it's waiting for the redirect that never
-            //        comes). Reply 302 → /Audio/{id}/main.mp3.
-            //
-            //   2. /Audio/{id}/main.mp3 (or /stream, /File, /Download, etc.)
+            //   1. /Audio/{id}/universal and all other audio routes
             //      → return audio bytes proxied from ytmusic-stream-server.
             //
+            //   2. Internet radio entries above
+            //      → redirect directly to the external station stream.
+            //
             // Native clients (Finer iOS) just hit /Items/{id}/File directly
-            // and never go through /universal, so they only see flow 2.
+            // and use the same proxy path for discovery tracks.
             // Video stream — synthetic MusicVideo stub. Hits hit any of:
             //   /Videos/{id}/stream         (web)
             //   /Videos/{id}/stream.mp4     (web with format hint)
@@ -353,26 +350,6 @@ public class MusicItemDetailActionFilter : IAsyncActionFilter, IAsyncResultFilte
                 }
                 else
                 {
-                    var rawPath = ctx.HttpContext.Request.Path.Value ?? string.Empty;
-                    bool isUniversal = rawPath.IndexOf("/universal", StringComparison.OrdinalIgnoreCase) > 0;
-                    bool wantsRedirect = isUniversal &&
-                        ctx.HttpContext.Request.Query.TryGetValue("EnableRedirection", out var redirVal) &&
-                        string.Equals(redirVal.ToString(), "true", StringComparison.OrdinalIgnoreCase);
-
-                    if (wantsRedirect)
-                    {
-                        var redirTarget = $"/Audio/{aId:N}/main.mp3";
-                        // Forward the api_key so the redirect target stays auth'd.
-                        if (ctx.HttpContext.Request.Query.TryGetValue("ApiKey", out var ak)
-                            || ctx.HttpContext.Request.Query.TryGetValue("api_key", out ak))
-                        {
-                            redirTarget += $"?api_key={Uri.EscapeDataString(ak.ToString())}";
-                        }
-                        _log.LogInformation("[mdiscover] /Audio universal redirect: {Id} → {Target}", aId, redirTarget);
-                        ctx.Result = new RedirectResult(redirTarget, permanent: false);
-                        return;
-                    }
-
                     var qs = $"artist={Uri.EscapeDataString(aEntry.Artist ?? string.Empty)}&title={Uri.EscapeDataString(aEntry.TrackTitle ?? string.Empty)}";
                     var upstreamUrl = $"{cfg.YtMusicStreamServerUrl.TrimEnd('/')}/stream?{qs}";
                     _log.LogInformation("[mdiscover] /Audio proxy: {Artist} - {Title} ← {Url}", aEntry.Artist, aEntry.TrackTitle, upstreamUrl);
