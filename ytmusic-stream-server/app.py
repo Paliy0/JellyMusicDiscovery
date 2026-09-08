@@ -254,24 +254,126 @@ def search(artist: str = Query(""), title: str = Query(...)):
     return match
 
 
-async def _proxy_audio_with_retry(video_id: str, request: Request):
+async def _proxy_audio_with_retry(video_id: str, request: Request, raw: bool = False):
     """
     Fetch the upstream audio URL and stream it. If upstream returns 403/410
     (URL expired, peer rejected, etc.) we re-resolve the videoId once and
     retry — handles the "URL was cached but YouTube already invalidated it"
     case that surfaces as random MediaDecodeError on subsequent plays.
+
+    raw=True serves YouTube's native AAC bytes untouched (see
+    _passthrough_audio); raw=False keeps the legacy MP3 transcode path.
     """
     for attempt in (0, 1):
         force = attempt == 1
         audio_url = get_audio_url(video_id, force=force)
         if not audio_url:
             raise HTTPException(status_code=502, detail="yt-dlp could not resolve audio URL.")
-        result = await _proxy_audio(audio_url, request)
+        if raw:
+            result = await _passthrough_audio(audio_url, request)
+        else:
+            result = await _proxy_audio(audio_url, request)
         if result.status_code in (403, 410, 502, 504) and attempt == 0:
             log.info("upstream returned %d on first attempt, refreshing URL", result.status_code)
             continue
         return result
     raise HTTPException(status_code=502, detail="upstream rejected even after URL refresh")
+
+
+# =====================================================================
+# Passthrough — serve YouTube's native AAC/M4A bytes with no transcode.
+#
+# Why this exists: the MP3 path below burns ~4.15s of CPU per cold track
+# (measured, libmp3lame 192k, 4-min track) and nothing reaches the client
+# until the encode finishes. It also re-encodes lossy→lossy (AAC 128 →
+# MP3 192), so it produces *worse* audio at *double* the bytes. Passing
+# itag 140 through untouched drops cold TTFB ~5.9s → ~1.9s at ~0 CPU.
+#
+# ⚠️ googlevideo THROTTLES open-ended GETs on these URLs. Measured on the
+# same URL, same host: a plain `GET <url>` runs at 0.03 MB/s (116.8s for
+# a 3.8 MB track), while sequential 1 MiB Range requests run at 6.5 MB/s
+# (0.59s) — ~200x. ffmpeg only ever felt fast because it ranges
+# internally. NEVER replace this with a single open-ended GET or a naive
+# stream-the-response passthrough; that is the trap.
+# =====================================================================
+
+RANGE_CHUNK = 1 << 20  # 1 MiB — comfortably past the throttle boundary
+_UA = "Mozilla/5.0"
+
+
+async def _upstream_head(audio_url: str) -> tuple[int, str]:
+    """(total_bytes, content_type) for the upstream URL."""
+    async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+        r = await client.head(audio_url, headers={"User-Agent": _UA})
+        r.raise_for_status()
+        total = int(r.headers.get("content-length") or 0)
+        ctype = r.headers.get("content-type") or "audio/mp4"
+    return total, ctype
+
+
+async def _iter_ranges(audio_url: str, start: int, end: int):
+    """Yield bytes [start, end] inclusive, fetched as sequential Range chunks."""
+    async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+        pos = start
+        while pos <= end:
+            stop = min(pos + RANGE_CHUNK - 1, end)
+            r = await client.get(
+                audio_url,
+                headers={"User-Agent": _UA, "Range": f"bytes={pos}-{stop}"},
+            )
+            if r.status_code not in (200, 206):
+                log.warning("range %d-%d returned %s, aborting", pos, stop, r.status_code)
+                return
+            chunk = r.content
+            if not chunk:
+                return
+            yield chunk
+            pos += len(chunk)
+
+
+async def _passthrough_audio(audio_url: str, request: Request):
+    """Serve upstream AAC untouched, with real Content-Length + Range support."""
+    try:
+        total, ctype = await _upstream_head(audio_url)
+    except Exception as ex:
+        log.warning("passthrough HEAD failed: %s", ex)
+        return Response(status_code=502, content=b"upstream HEAD failed")
+    if total <= 0:
+        log.warning("passthrough: upstream gave no content-length")
+        return Response(status_code=502, content=b"no content-length upstream")
+
+    start, end, status = 0, total - 1, 200
+    headers = {"accept-ranges": "bytes", "content-type": ctype}
+
+    rng = request.headers.get("range")
+    if rng and rng.startswith("bytes="):
+        spec = rng.split("=", 1)[1].split(",")[0].strip()
+        s, _, e = spec.partition("-")
+        try:
+            if s:
+                start = int(s)
+                end = int(e) if e else total - 1
+            elif e:  # suffix form: bytes=-N (last N bytes)
+                start = total - int(e)
+            start = max(0, min(start, total - 1))
+            end = max(start, min(end, total - 1))
+            status = 206
+            headers["content-range"] = f"bytes {start}-{end}/{total}"
+        except ValueError:
+            start, end, status = 0, total - 1, 200
+            headers.pop("content-range", None)
+
+    headers["content-length"] = str(end - start + 1)
+    log.info("passthrough %s bytes %d-%d/%d", ctype, start, end, total)
+
+    if request.method == "HEAD":
+        return Response(status_code=status, headers=headers)
+
+    return StreamingResponse(
+        _iter_ranges(audio_url, start, end),
+        status_code=status,
+        headers=headers,
+    )
 
 
 CACHE_DIR = "/tmp/ytmusic-cache"
@@ -365,10 +467,13 @@ async def _proxy_audio(audio_url: str, request: Request):
 
 
 @app.api_route("/stream", methods=["GET", "HEAD"])
-async def stream(request: Request, artist: str = Query(""), title: str = Query(...)):
+async def stream(request: Request, artist: str = Query(""), title: str = Query(...), raw: int = Query(0)):
     match = best_match(artist, title)
     if not match or not match.get("videoId"):
         raise HTTPException(status_code=404, detail="No YT Music match.")
+    if raw:
+        # _passthrough_audio answers HEAD itself with the real headers.
+        return await _proxy_audio_with_retry(match["videoId"], request, raw=True)
     if request.method == "HEAD":
         # Quick HEAD on upstream so client gets content-type / content-length.
         audio_url = get_audio_url(match["videoId"])
@@ -388,7 +493,9 @@ async def stream(request: Request, artist: str = Query(""), title: str = Query(.
 
 
 @app.api_route("/stream/by-video/{video_id}", methods=["GET", "HEAD"])
-async def stream_by_video(video_id: str, request: Request):
+async def stream_by_video(video_id: str, request: Request, raw: int = Query(0)):
+    if raw:
+        return await _proxy_audio_with_retry(video_id, request, raw=True)
     if request.method == "HEAD":
         return Response(status_code=200, headers={"accept-ranges": "bytes"})
     return await _proxy_audio_with_retry(video_id, request)
