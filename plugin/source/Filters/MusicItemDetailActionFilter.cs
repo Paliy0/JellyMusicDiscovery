@@ -1624,22 +1624,37 @@ public class MusicItemDetailActionFilter : IAsyncActionFilter, IAsyncResultFilte
             _log.LogInformation("[mdiscover] session nudge: session resolved id={Id} client={Client}",
                 session.Id, session.Client);
 
-            // 3. Fire OnPlaybackStart with the stub's ID. ISessionManager will
-            // GetItemById(stubId) — which now returns the synthetic Audio we
-            // just registered — and broadcast the session update.
-            var info = new MediaBrowser.Model.Session.PlaybackStartInfo
-            {
-                ItemId = stubId,
-                SessionId = session.Id,
-                MediaSourceId = stubId.ToString("N"),
-                CanSeek = true,
-                IsPaused = false,
-                IsMuted = false,
-                PlayMethod = MediaBrowser.Model.Session.PlayMethod.DirectStream,
-                PositionTicks = 0,
-            };
-            await _sessionManager.OnPlaybackStart(info).ConfigureAwait(false);
-            _log.LogInformation("[mdiscover] session nudge: OnPlaybackStart fired for stub {Id} on session {Session}", stubId, session.Id);
+            // 3. We deliberately DO NOT call ISessionManager.OnPlaybackStart for
+            // stubs on Jellyfin 12.0. It used to be fired here to broadcast a
+            // now-playing update (gapless clients otherwise keep showing the
+            // previous track), but on 12.0 it destabilises the whole server:
+            //
+            //   OnPlaybackStart(info)
+            //     -> GetNowPlayingItem() resolves the stub, because
+            //        LibraryRegistrar.RegisterStubTrack() put a synthetic Audio
+            //        in ILibraryManager's IN-MEMORY cache via RegisterItem()
+            //     -> OnPlaybackStart(user, item)
+            //     -> _userDataManager.SaveUserData(...)
+            //     -> INSERT INTO UserData (ItemId = <stub guid>, ...)
+            //     -> SQLite Error 19: FOREIGN KEY constraint failed
+            //
+            // because RegisterItem() never persists a BaseItems row, and 12.0
+            // added a real FK: FK_UserData_BaseItems_ItemId -> BaseItems(Id).
+            // 10.11 had no such constraint, so this silently worked before.
+            //
+            // The failed SaveChanges leaks EF Core DbContexts. They accumulate
+            // per play until the pool is exhausted, at which point EVERY
+            // authenticated request hangs (token validation needs the DB) while
+            // unauthenticated ones still answer instantly — the server looks
+            // simultaneously "up" and "unavailable". Observed 2026-09-08:
+            // 0 -> 7 -> 24 failures across three log files in one evening,
+            // ending in a hard hang that needed a restart.
+            //
+            // Re-enabling this requires giving stubs a REAL BaseItems row
+            // first; until then the now-playing card is the cheaper thing to
+            // lose. Recently Played is unaffected — it uses the plugin's own
+            // tracker below, not Jellyfin's UserData.
+            _log.LogDebug("[mdiscover] session nudge: skipping OnPlaybackStart for stub {Id} (12.0 UserData FK)", stubId);
 
             // Record this play into our recently-played tracker so the home-
             // screen Recently Played row can include this stub.
