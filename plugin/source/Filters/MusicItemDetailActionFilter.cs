@@ -351,7 +351,14 @@ public class MusicItemDetailActionFilter : IAsyncActionFilter, IAsyncResultFilte
                 else
                 {
                     var qs = $"artist={Uri.EscapeDataString(aEntry.Artist ?? string.Empty)}&title={Uri.EscapeDataString(aEntry.TrackTitle ?? string.Empty)}";
-                    var upstreamUrl = $"{cfg.YtMusicStreamServerUrl.TrimEnd('/')}/stream?{qs}";
+                    // raw=1 → ytmusic-stream-server passes YouTube's native AAC
+                    // (itag 140, ~128k m4a) through untouched instead of
+                    // re-encoding it to MP3. The transcode cost ~4.15s of CPU
+                    // per cold track and served *worse* audio at double the
+                    // bytes (lossy AAC 128 → lossy MP3 192). Measured on the
+                    // same track: TTFB 6.03s → 0.46s, 6.35 MB → 4.28 MB.
+                    // MediaSource below must stay in sync (aac / m4a).
+                    var upstreamUrl = $"{cfg.YtMusicStreamServerUrl.TrimEnd('/')}/stream?{qs}&raw=1";
                     _log.LogInformation("[mdiscover] /Audio proxy: {Artist} - {Title} ← {Url}", aEntry.Artist, aEntry.TrackTitle, upstreamUrl);
 
                     // Fire-and-forget: nudge Jellyfin's session state so the
@@ -1306,15 +1313,7 @@ public class MusicItemDetailActionFilter : IAsyncActionFilter, IAsyncResultFilte
 
         if (!TryGuidAfterSegment(path, "/Playlists/", out var playlistId)) return Task.FromResult(false);
 
-        var ids = new List<Guid>();
-        foreach (var k in new[] { "ids", "Ids" })
-        {
-            if (ctx.HttpContext.Request.Query.TryGetValue(k, out var qs))
-            {
-                foreach (var s in qs.ToString().Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-                    if (Guid.TryParse(s, out var g)) ids.Add(g);
-            }
-        }
+        var ids = CollectGuidsFromQuery(ctx.HttpContext, "ids");
         if (ids.Count == 0) return Task.FromResult(false);
 
         // Split into stubs (handled by us) and reals (let Jellyfin handle).
@@ -1356,15 +1355,7 @@ public class MusicItemDetailActionFilter : IAsyncActionFilter, IAsyncResultFilte
         // Jellyfin's DELETE uses entryIds (LinkedChild.Id, not ItemId) —
         // but for our injected stubs the entry id IS the stub guid, since
         // we never add a Jellyfin-side entry. So treat them as same.
-        var ids = new List<Guid>();
-        foreach (var k in new[] { "entryIds", "EntryIds", "ids", "Ids" })
-        {
-            if (ctx.HttpContext.Request.Query.TryGetValue(k, out var qs))
-            {
-                foreach (var s in qs.ToString().Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-                    if (Guid.TryParse(s, out var g)) ids.Add(g);
-            }
-        }
+        var ids = CollectGuidsFromQuery(ctx.HttpContext, "entryIds", "ids");
         if (ids.Count == 0) return false;
 
         int removed = 0;
@@ -1399,17 +1390,8 @@ public class MusicItemDetailActionFilter : IAsyncActionFilter, IAsyncResultFilte
         if (path.IndexOf("/Playlists", StringComparison.OrdinalIgnoreCase) < 0) return;
         if (!HttpMethods.IsPost(ctx.HttpContext.Request.Method)) return;
 
-        var idsToRegister = new List<Guid>();
-
         // Source 1: query string ?ids=...
-        foreach (var k in new[] { "ids", "Ids" })
-        {
-            if (ctx.HttpContext.Request.Query.TryGetValue(k, out var qs))
-            {
-                foreach (var s in qs.ToString().Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-                    if (Guid.TryParse(s, out var g)) idsToRegister.Add(g);
-            }
-        }
+        var idsToRegister = CollectGuidsFromQuery(ctx.HttpContext, "ids");
 
         // Source 2 & 3: walk bound action arguments via reflection. Look for
         // any property/field named "Ids" or "ItemIds" containing GUIDs.
@@ -1694,7 +1676,14 @@ public class MusicItemDetailActionFilter : IAsyncActionFilter, IAsyncResultFilte
             using var http = _httpFactory.CreateClient();
             http.Timeout = Timeout.InfiniteTimeSpan; // streaming response
 
-            using var req = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, upstreamUrl);
+            // Mirror the client's method. The web player probes with HEAD before
+            // the GET; issuing a GET upstream for it (and then trying to write a
+            // body onto a HEAD response) threw and returned 503 after ~2.3s,
+            // delaying every cold start by that much before the real GET began.
+            var isHead = HttpMethods.IsHead(httpCtx.Request.Method);
+            using var req = new System.Net.Http.HttpRequestMessage(
+                isHead ? System.Net.Http.HttpMethod.Head : System.Net.Http.HttpMethod.Get,
+                upstreamUrl);
             if (httpCtx.Request.Headers.TryGetValue("Range", out var range) && !string.IsNullOrWhiteSpace(range))
                 req.Headers.TryAddWithoutValidation("Range", range.ToString());
 
@@ -1724,6 +1713,10 @@ public class MusicItemDetailActionFilter : IAsyncActionFilter, IAsyncResultFilte
                 httpCtx.Response.Headers["Accept-Ranges"] = ar.ToArray();
             else
                 httpCtx.Response.Headers["Accept-Ranges"] = "bytes";
+
+            // A HEAD response carries headers only — writing a body here is what
+            // used to throw and surface as 503.
+            if (isHead) return;
 
             await using var stream = await upstream.Content.ReadAsStreamAsync(httpCtx.RequestAborted).ConfigureAwait(false);
 
@@ -1900,8 +1893,13 @@ public class MusicItemDetailActionFilter : IAsyncActionFilter, IAsyncResultFilte
             : null;
 
         // PlaybackInfo metadata MUST match the bytes we actually serve.
-        // ytmusic-stream-server transcodes everything to MP3 (192kbps stereo)
-        // so the audio engine can detect end-of-stream cleanly.
+        // ytmusic-stream-server is called with raw=1, which passes YouTube's
+        // native itag 140 through untouched: AAC-LC ~128kbps stereo in an MP4
+        // container. It is a fragmented MP4 (24 moof atoms) but carries a moov
+        // with the full duration, and we serve a real Content-Length, so the
+        // audio engine still sees a definitive end-of-stream. If you ever
+        // switch back to the MP3 transcode path, change these back to
+        // mp3/192_000 or playback breaks in confusing ways.
         //
         // Protocol=File + IsRemote=false matches what Jellyfin returns for
         // physical-library tracks. Web's player has a path that uses
@@ -1911,8 +1909,8 @@ public class MusicItemDetailActionFilter : IAsyncActionFilter, IAsyncResultFilte
         var audioStream = new MediaStream
         {
             Type = MediaStreamType.Audio,
-            Codec = "mp3",
-            BitRate = 192_000,
+            Codec = "aac",
+            BitRate = 128_000,
             SampleRate = 44_100,
             Channels = 2,
             ChannelLayout = "stereo",
@@ -1930,17 +1928,17 @@ public class MusicItemDetailActionFilter : IAsyncActionFilter, IAsyncResultFilte
             // /data/... is what Jellyfin returns for real items — web sees
             // it as a server-side filesystem path, not a URL, and falls
             // through to /Audio/{id}/universal instead.
-            Path = $"/data/music/streamed/{id:N}.mp3",
+            Path = $"/data/music/streamed/{id:N}.m4a",
             Protocol = MediaProtocol.File,
             IsRemote = false,
             Type = MediaSourceType.Default,
             Name = e.TrackTitle ?? "(unknown track)",
-            Container = "mp3",
+            Container = "m4a",
             SupportsTranscoding = true,
             SupportsDirectStream = true,
             SupportsDirectPlay = true,
             RunTimeTicks = runtimeTicks,
-            Bitrate = 192_000,
+            Bitrate = 128_000,
             DefaultAudioStreamIndex = 0,
             MediaStreams = new List<MediaStream> { audioStream },
             MediaAttachments = Array.Empty<MediaBrowser.Model.Entities.MediaAttachment>(),
@@ -2043,27 +2041,37 @@ public class MusicItemDetailActionFilter : IAsyncActionFilter, IAsyncResultFilte
                 && path.EndsWith("/Items", StringComparison.OrdinalIgnoreCase));
         if (!isBulkPath) return false;
 
-        foreach (var k in new[] { "ids", "Ids" })
-        {
-            if (http.Request.Query.TryGetValue(k, out var qs))
-                foreach (var part in qs.ToString().Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-                    if (Guid.TryParse(part, out var g)) ids.Add(g);
-        }
+        ids = CollectGuidsFromQuery(http, "ids");
         return ids.Count > 0;
+    }
+
+    /// <summary>
+    /// Collect GUIDs from the given query keys, de-duplicated, in request order.
+    ///
+    /// ⚠️ ASP.NET Core's IQueryCollection is CASE-INSENSITIVE. Looking up both
+    /// "ids" and "Ids" therefore hits the SAME parameter and appended every GUID
+    /// twice — which doubled an 8-track album into 16 items for the web client.
+    /// The client then indexed into the doubled array, so clicking row 5 played
+    /// track 3 and "next" replayed the same track from the duplicate block.
+    /// Pass only genuinely DISTINCT keys (e.g. "entryIds" vs "ids"), never
+    /// casing variants of one key, and always keep the de-dupe.
+    /// </summary>
+    private static List<Guid> CollectGuidsFromQuery(HttpContext http, params string[] keys)
+    {
+        var ids = new List<Guid>();
+        var seen = new HashSet<Guid>();
+        foreach (var k in keys)
+        {
+            if (!http.Request.Query.TryGetValue(k, out var qs)) continue;
+            foreach (var part in qs.ToString().Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                if (Guid.TryParse(part, out var g) && seen.Add(g)) ids.Add(g);
+        }
+        return ids;
     }
 
     private static bool TryExtractGuidListFromQuery(HttpContext http, string key, out List<Guid> ids)
     {
-        ids = new List<Guid>();
-        // ASP.NET case-sensitive matching: try both casings (UpperFirst is the doc convention; the SDK sends lower).
-        foreach (var k in new[] { key, char.ToUpperInvariant(key[0]) + key[1..] })
-        {
-            if (http.Request.Query.TryGetValue(k, out var qs))
-            {
-                foreach (var part in qs.ToString().Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-                    if (Guid.TryParse(part, out var g)) ids.Add(g);
-            }
-        }
+        ids = CollectGuidsFromQuery(http, key);
         return ids.Count > 0;
     }
 
@@ -2156,8 +2164,8 @@ public class MusicItemDetailActionFilter : IAsyncActionFilter, IAsyncResultFilte
                     new MediaStream
                     {
                         Type = MediaStreamType.Audio,
-                        Codec = "mp3",
-                        BitRate = 192_000,
+                        Codec = "aac",
+                        BitRate = 128_000,
                         SampleRate = 44_100,
                         Channels = 2,
                         ChannelLayout = "stereo",
