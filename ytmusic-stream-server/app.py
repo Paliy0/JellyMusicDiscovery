@@ -10,6 +10,8 @@ Endpoints:
                            -> 302 redirect to a direct audio URL (or 502 on failure)
   GET /stream/by-video/{videoId}
                            -> 302 redirect to a direct audio URL for that video
+  GET /radio?videoId= | ?artist=&title= | ?artist=
+                           -> {seed, count, tracks:[{videoId,title,artist,album,durationSeconds,thumbnail}]}
 
 Notes:
   - YouTube audio URLs are signed and short-lived (~6 hours), but the redirect
@@ -27,6 +29,19 @@ from typing import Optional
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse, JSONResponse, StreamingResponse, Response
 from ytmusicapi import YTMusic
+import ytmusicapi.mixins.watch as _yt_watch
+
+# ytmusicapi 1.8.2's get_watch_playlist dies with KeyError('endpoint') when a
+# song's "Related"/"Lyrics" tab has no browse endpoint (most songs now), before
+# returning any tracks. /radio doesn't use those ids, so treat missing as None.
+# ponytail: monkeypatch pinned to 1.8.2; drop it when ytmusicapi is upgraded.
+_orig_tab_browse_id = _yt_watch.get_tab_browse_id
+def _tab_browse_id_or_none(renderer, tab_id):
+    try:
+        return _orig_tab_browse_id(renderer, tab_id)
+    except (KeyError, IndexError):
+        return None
+_yt_watch.get_tab_browse_id = _tab_browse_id_or_none
 import httpx
 import yt_dlp
 
@@ -239,6 +254,50 @@ def best_match(artist: str, title: str) -> Optional[dict]:
         "durationSeconds": top.get("duration_seconds"),
         "thumbnail": (top.get("thumbnails") or [{}])[-1].get("url"),
     }
+
+
+# =====================================================================
+# /radio — YouTube Music's "song radio" (the watch playlist with radio=True)
+# for a seed track. Used by the Jellyfin plugin to back Instant Mix with
+# real recommendations. Seed by videoId, by artist+title, or by artist alone
+# (that artist's top song).
+# =====================================================================
+@app.get("/radio")
+def radio(videoId: str = Query(""), artist: str = Query(""), title: str = Query(""),
+          limit: int = Query(50, ge=1, le=100)):
+    vid = videoId
+    try:
+        if not vid and title:
+            vid = (best_match(artist, title) or {}).get("videoId")
+        if not vid and artist:
+            vid = next((r.get("videoId") for r in yt().search(artist, filter="songs", limit=3) if r.get("videoId")), None)
+        if not vid:
+            raise HTTPException(status_code=404, detail="no seed track")
+        wp = yt().get_watch_playlist(videoId=vid, radio=True, limit=limit)
+    except HTTPException:
+        raise
+    except Exception as ex:
+        log.warning("radio for %s failed: %s", vid or f"{artist} - {title}", ex)
+        raise HTTPException(status_code=502, detail="ytmusicapi radio failed")
+
+    def secs(length):  # "3:45" / "1:02:03" -> seconds
+        try:
+            n = 0
+            for part in (length or "").split(":"):
+                n = n * 60 + int(part)
+            return n or None
+        except ValueError:
+            return None
+
+    tracks = [{
+        "videoId": t["videoId"],
+        "title": t.get("title"),
+        "artist": ", ".join(a.get("name") for a in (t.get("artists") or []) if a.get("name")),
+        "album": (t.get("album") or {}).get("name"),
+        "durationSeconds": secs(t.get("length")),
+        "thumbnail": ((t.get("thumbnail") or [{}])[-1] or {}).get("url"),
+    } for t in wp.get("tracks") or [] if t.get("videoId")]
+    return {"seed": vid, "count": len(tracks), "tracks": tracks}
 
 
 @app.get("/health")

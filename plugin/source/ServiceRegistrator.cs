@@ -39,12 +39,15 @@ public class ServiceRegistrator : IPluginServiceRegistrator
 
         services.Configure<MvcOptions>(opts =>
         {
+            // first: Instant Mix must be answered before the item filters see the stub id
+            opts.Filters.Add<InstantMixRadioFilter>();
             opts.Filters.Add<MusicSearchActionFilter>();
             opts.Filters.Add<MusicItemDetailActionFilter>();
             opts.Filters.Add<MusicImageActionFilter>();
             opts.Filters.Add<MusicPlaybackInfoFilter>();
         });
 
+        services.AddScoped<InstantMixRadioFilter>();
         services.AddScoped<MusicSearchActionFilter>();
         services.AddScoped<MusicItemDetailActionFilter>();
         services.AddScoped<MusicImageActionFilter>();

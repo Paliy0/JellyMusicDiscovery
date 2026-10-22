@@ -2111,7 +2111,7 @@ public class MusicItemDetailActionFilter : IAsyncActionFilter, IAsyncResultFilte
         return ids.Count > 0;
     }
 
-    private static BaseItemDto BuildDtoFromCache(Guid id, DiscoveryItemCache.Entry e)
+    internal static BaseItemDto BuildDtoFromCache(Guid id, DiscoveryItemCache.Entry e)
     {
         var imageTags = new Dictionary<ImageType, string> { { ImageType.Primary, "deezer-" + id.ToString("N") } };
         var blurHashes = new Dictionary<ImageType, Dictionary<string, string>> { { ImageType.Primary, new Dictionary<string, string>() } };
