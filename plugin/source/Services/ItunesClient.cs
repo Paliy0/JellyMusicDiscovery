@@ -103,5 +103,7 @@ public class ItunesClient
         [JsonPropertyName("trackId")] public long? TrackId { get; set; }
         [JsonPropertyName("artworkUrl100")] public string? ArtworkUrl100 { get; set; }
         [JsonPropertyName("artworkUrl60")] public string? ArtworkUrl60 { get; set; }
+        // Set only on YouTube Music songs folded into this list (MusicSearchActionFilter.SearchYtSongsAsync).
+        [JsonIgnore] public string? VideoId { get; set; }
     }
 }

@@ -880,12 +880,14 @@ public class MusicSearchActionFilter : IAsyncResultFilter
         var itunesTask = cfg.EnableItunesSearch
             ? _itunes.SearchSongsAsync(term, limit, ct)
             : Task.FromResult<ItunesClient.ITunesSearchResponse?>(null);
-        await Task.WhenAll(artistsTask, albumsTask, tracksTask, itunesTask).ConfigureAwait(false);
+        var ytTask = SearchYtSongsAsync(term, limit, cfg.YtMusicStreamServerUrl, ct);
+        await Task.WhenAll(artistsTask, albumsTask, tracksTask, itunesTask, ytTask).ConfigureAwait(false);
 
         var artists = artistsTask.Result.Data ?? new();
         var albums = albumsTask.Result.Data ?? new();
         var tracks = tracksTask.Result.Data ?? new();
-        var itunesSongs = itunesTask.Result?.Results ?? new();
+        // YouTube Music songs ride along with iTunes (song-only sources, same dedupe), after it.
+        var itunesSongs = (itunesTask.Result?.Results ?? new()).Concat(ytTask.Result).ToList();
 
         switch (or.Value)
         {
@@ -1141,7 +1143,8 @@ public class MusicSearchActionFilter : IAsyncResultFilter
                 var iTrackKey = $"{s.ArtistName}|{NormalizeTitle(s.TrackName)}";
                 if (existingTrackKeys.Contains(iTrackKey)) continue;
 
-                var id = s.TrackId.HasValue
+                var id = s.VideoId is { } vid ? Services.DiscoveryManager.StubGuid("yt-track", vid)
+                    : s.TrackId.HasValue
                     ? Services.DiscoveryManager.StubGuid("itunes-track", s.TrackId.Value.ToString())
                     : Services.DiscoveryManager.StubGuid("itunes-track-name", iTrackKey);
                 var artwork = ItunesClient.UpscaleArtworkUrl(s.ArtworkUrl100, 1000);
@@ -1155,6 +1158,7 @@ public class MusicSearchActionFilter : IAsyncResultFilter
                     // by artist+title, same as YT-sourced discovery tracks.
                     PrimaryImageUrl = artwork,
                     DurationSeconds = null,
+                    VideoId = s.VideoId,
                 };
                 _cache.Put(id, trackEntry);
                 _registrar.RegisterStubTrack(id, trackEntry);
@@ -1215,7 +1219,8 @@ public class MusicSearchActionFilter : IAsyncResultFilter
             if (string.IsNullOrEmpty(s.TrackName) || string.IsNullOrEmpty(s.ArtistName)) continue;
             var key = $"{s.ArtistName}|{NormalizeTitle(s.TrackName)}";
             if (seenTrackKeys.Contains(key)) continue;
-            var id = s.TrackId.HasValue
+            var id = s.VideoId is { } vid ? Services.DiscoveryManager.StubGuid("yt-track", vid)
+                : s.TrackId.HasValue
                 ? Services.DiscoveryManager.StubGuid("itunes-track", s.TrackId.Value.ToString())
                 : Services.DiscoveryManager.StubGuid("itunes-track-name", key);
             var artwork = ItunesClient.UpscaleArtworkUrl(s.ArtworkUrl100, 1000);
@@ -1227,6 +1232,7 @@ public class MusicSearchActionFilter : IAsyncResultFilter
                 TrackTitle = s.TrackName,
                 PrimaryImageUrl = artwork,
                 DurationSeconds = null,
+                VideoId = s.VideoId,
             };
             _cache.Put(id, entry);
             _registrar.RegisterStubTrack(id, entry);
@@ -1407,6 +1413,51 @@ public class MusicSearchActionFilter : IAsyncResultFilter
     /// the ArtistItems/AlbumArtists pair — same approach we use for YT
     /// playlist tracks.
     /// </summary>
+    /// <summary>
+    /// YouTube Music song search via ytmusic-stream-server /search/songs, shaped
+    /// as iTunes songs so it reuses that merge path. Finds cross-script matches
+    /// Deezer misses ("endspiel" → Эндшпиль). Empty on any error or timeout.
+    /// </summary>
+    private async Task<List<ItunesClient.ITunesSong>> SearchYtSongsAsync(string term, int limit, string? baseUrl, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(baseUrl)) return new();
+        try
+        {
+            using var http = _httpFactory.CreateClient();
+            http.Timeout = TimeSpan.FromSeconds(6);
+            var r = await http.GetFromJsonAsync<YtSongsResponse>(
+                $"{baseUrl.TrimEnd('/')}/search/songs?q={Uri.EscapeDataString(term)}&limit={Math.Clamp(limit, 1, 25)}", ct).ConfigureAwait(false);
+            return (r?.Songs ?? new()).Where(s => !string.IsNullOrEmpty(s.VideoId)).Select(s => new ItunesClient.ITunesSong
+            {
+                ArtistName = s.Artist,
+                TrackName = s.Title,
+                CollectionName = s.Album,
+                // googleusercontent thumbs are sized in the URL; 120px is too small for cards
+                ArtworkUrl100 = s.Thumbnail is null ? null : System.Text.RegularExpressions.Regex.Replace(s.Thumbnail, @"w\d+-h\d+", "w544-h544"),
+                VideoId = s.VideoId,
+            }).ToList();
+        }
+        catch (Exception ex)
+        {
+            _log.LogDebug(ex, "[mdiscover] YT Music song search failed for {Term}", term);
+            return new();
+        }
+    }
+
+    private sealed class YtSongsResponse
+    {
+        public List<YtSong>? Songs { get; set; }
+    }
+
+    private sealed class YtSong
+    {
+        public string? VideoId { get; set; }
+        public string? Title { get; set; }
+        public string? Artist { get; set; }
+        public string? Album { get; set; }
+        public string? Thumbnail { get; set; }
+    }
+
     public static BaseItemDto BuildItunesTrackDto(Guid id, ItunesClient.ITunesSong s, string? artworkUrl)
     {
         NameGuidPair[]? artistPair = null;

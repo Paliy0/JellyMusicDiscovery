@@ -300,6 +300,26 @@ def radio(videoId: str = Query(""), artist: str = Query(""), title: str = Query(
     return {"seed": vid, "count": len(tracks), "tracks": tracks}
 
 
+# /search/songs — plain YT Music song search, several results. The plugin adds
+# these to Jellyfin search next to Deezer/iTunes: YT Music matches across
+# scripts ("endspiel" finds Эндшпиль), which Deezer does not.
+@app.get("/search/songs")
+def search_songs(q: str = Query(..., min_length=1), limit: int = Query(8, ge=1, le=25)):
+    try:
+        results = yt().search(q, filter="songs", limit=limit)
+    except Exception as ex:
+        log.warning("ytmusicapi song search failed for %r: %s", q, ex)
+        raise HTTPException(status_code=502, detail="ytmusicapi search failed")
+    return {"songs": [{
+        "videoId": r["videoId"],
+        "title": r.get("title"),
+        "artist": ", ".join(a.get("name") for a in (r.get("artists") or []) if a.get("name")),
+        "album": (r.get("album") or {}).get("name"),
+        "durationSeconds": r.get("duration_seconds"),
+        "thumbnail": (r.get("thumbnails") or [{}])[-1].get("url"),
+    } for r in results[:limit] if r.get("videoId")]}
+
+
 @app.get("/health")
 def health():
     return {"ok": True, "service": "ytmusic-stream-server", "version": "0.1.0"}
