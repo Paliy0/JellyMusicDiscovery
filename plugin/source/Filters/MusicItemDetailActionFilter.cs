@@ -181,11 +181,15 @@ public class MusicItemDetailActionFilter : IAsyncActionFilter, IAsyncResultFilte
             // shows the previous track's title and artwork even though the audio
             // moved on. Intercept and return 204 No Content so the client gets
             // a clean success.
+            // Any stub kind, not just tracks: a stub music video that reaches
+            // Jellyfin's PlaystateController writes UserData for an id with no
+            // BaseItems row -> FK failure -> leaked DbContexts -> the whole
+            // server wedges (2026-10-22).
             if (IsSessionsPlayingRoute(ctx) && TryExtractSessionItemId(ctx, out var sesId)
-                && _cache.TryGet(sesId, out var sesEntry) && sesEntry is { Kind: "track" })
+                && _cache.TryGet(sesId, out var sesEntry) && sesEntry is not null)
             {
-                _log.LogInformation("[mdiscover] Sessions/Playing intercepted for stub track {Id} ({Path})",
-                    sesId, ctx.HttpContext.Request.Path);
+                _log.LogInformation("[mdiscover] Sessions/Playing intercepted for stub {Kind} {Id} ({Path})",
+                    sesEntry.Kind, sesId, ctx.HttpContext.Request.Path);
                 ctx.Result = new NoContentResult();
                 return;
             }
@@ -236,6 +240,20 @@ public class MusicItemDetailActionFilter : IAsyncActionFilter, IAsyncResultFilte
                 {
                     _log.LogWarning("[mdiscover] favorite tapped on UNKNOWN id {Id} — neither in our stub cache nor in Jellyfin's library. Likely a stale client cache from before a restart.", favId);
                 }
+            }
+
+            // Mark played/unplayed (POST/DELETE /UserPlayedItems/{itemId}) saves
+            // UserData too: same FK failure as above for stubs.
+            if (TryGuidAfterSegment(ctx.HttpContext.Request.Path.Value ?? "", "PlayedItems/", out var plId)
+                && _cache.TryGet(plId, out var plEntry) && plEntry is not null)
+            {
+                ctx.Result = new ObjectResult(new MediaBrowser.Model.Dto.UserItemDataDto
+                {
+                    ItemId = plId,
+                    Played = HttpMethods.IsPost(ctx.HttpContext.Request.Method),
+                    Key = plId.ToString("N"),
+                });
+                return;
             }
 
             if (IsUserDataUpdateRoute(ctx, out var udId, out var udIsFav))
