@@ -376,7 +376,10 @@ public class MusicItemDetailActionFilter : IAsyncActionFilter, IAsyncResultFilte
                     // bytes (lossy AAC 128 → lossy MP3 192). Measured on the
                     // same track: TTFB 6.03s → 0.46s, 6.35 MB → 4.28 MB.
                     // MediaSource below must stay in sync (aac / m4a).
-                    var upstreamUrl = $"{cfg.YtMusicStreamServerUrl.TrimEnd('/')}/stream?{qs}&raw=1";
+                    // Tracks made from a YouTube video (as-track) play that exact video, not a search.
+                    var upstreamUrl = string.IsNullOrEmpty(aEntry.VideoId)
+                        ? $"{cfg.YtMusicStreamServerUrl.TrimEnd('/')}/stream?{qs}&raw=1"
+                        : $"{cfg.YtMusicStreamServerUrl.TrimEnd('/')}/stream/by-video/{aEntry.VideoId}?raw=1";
                     _log.LogInformation("[mdiscover] /Audio proxy: {Artist} - {Title} ← {Url}", aEntry.Artist, aEntry.TrackTitle, upstreamUrl);
 
                     // Fire-and-forget: nudge Jellyfin's session state so the

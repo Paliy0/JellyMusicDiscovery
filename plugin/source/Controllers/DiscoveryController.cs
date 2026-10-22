@@ -50,6 +50,29 @@ public class DiscoveryController : ControllerBase
     ///   - DeezerAlbum present → use the artist+album text lookup path
     ///   - neither → fall back to the item's Name + Artists
     /// </summary>
+    /// <summary>
+    /// Turns a YouTube video stub into an audio track stub (same videoId), so
+    /// it can go in audio playlists. Used by the Playlist Importer for tracks
+    /// that only exist on YouTube (no Deezer match). Returns the track id.
+    /// </summary>
+    [HttpPost("as-track/{itemId}")]
+    public IActionResult AsTrack(Guid itemId)
+    {
+        if (!_cache.TryGet(itemId, out var v) || v is not { Kind: "video" } || string.IsNullOrEmpty(v.VideoId))
+            return NotFound();
+        var id = DiscoveryManager.StubGuid("yt-track", v.VideoId);
+        _cache.Put(id, new DiscoveryItemCache.Entry
+        {
+            Kind = "track",
+            Artist = v.Artist,
+            TrackTitle = v.TrackTitle,
+            PrimaryImageUrl = v.PrimaryImageUrl,
+            DurationSeconds = v.DurationSeconds,
+            VideoId = v.VideoId,
+        });
+        return Ok(new { Id = id.ToString("N") });
+    }
+
     [HttpPost("request/album/{itemId}")]
     public async Task<IActionResult> RequestAlbum(string itemId, CancellationToken ct)
     {

@@ -84,7 +84,9 @@ public class StreamController : ControllerBase
         if (!string.IsNullOrWhiteSpace(cfg.YtMusicStreamServerUrl))
         {
             var qs = $"artist={Uri.EscapeDataString(artist)}&title={Uri.EscapeDataString(title)}";
-            var redirectUrl = $"{cfg.YtMusicStreamServerUrl.TrimEnd('/')}/stream?{qs}";
+            var redirectUrl = _cache.TryGet(itemId, out var ve) && !string.IsNullOrEmpty(ve?.VideoId)
+                ? $"{cfg.YtMusicStreamServerUrl.TrimEnd('/')}/stream/by-video/{ve.VideoId}"
+                : $"{cfg.YtMusicStreamServerUrl.TrimEnd('/')}/stream?{qs}";
             _log.LogInformation("[mdiscover] redirecting stream for {Artist} - {Title} → {Url}", artist, title, redirectUrl);
             return Redirect(redirectUrl);
         }
