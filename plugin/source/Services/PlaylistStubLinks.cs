@@ -23,14 +23,16 @@ namespace JellyMusicDiscovery.Services;
 public class PlaylistStubLinks
 {
     private readonly ConcurrentDictionary<Guid, List<Guid>> _byPlaylist = new();
-    private readonly ILogger<PlaylistStubLinks> _log;
+    private readonly ILogger _log;
     private readonly string? _persistFile;
     private readonly Timer? _saveTimer;
     private readonly object _saveLock = new();
     private int _dirty;
     private static readonly TimeSpan SaveDebounce = TimeSpan.FromMilliseconds(500);
 
-    public PlaylistStubLinks(ILogger<PlaylistStubLinks> log)
+    public PlaylistStubLinks(ILogger<PlaylistStubLinks> log) : this(log, "playlist-stubs.json") { }
+
+    protected PlaylistStubLinks(ILogger log, string fileName)
     {
         _log = log;
         try
@@ -39,7 +41,7 @@ public class PlaylistStubLinks
             if (!string.IsNullOrEmpty(dir))
             {
                 Directory.CreateDirectory(dir);
-                _persistFile = Path.Combine(dir, "playlist-stubs.json");
+                _persistFile = Path.Combine(dir, fileName);
                 Load();
                 _saveTimer = new Timer(_ => SaveIfDirty(), null, Timeout.Infinite, Timeout.Infinite);
             }
@@ -155,4 +157,14 @@ public class PlaylistStubLinks
         WriteIndented = false,
         PropertyNameCaseInsensitive = true,
     };
+}
+
+/// <summary>
+/// Each user's favorite stub tracks, the same way playlists keep theirs: keyed by user id
+/// instead of playlist id. Jellyfin can't save user data for an id with no BaseItems row.
+/// File: &lt;plugin-data-dir&gt;/favorite-stubs.json
+/// </summary>
+public class FavoriteStubLinks : PlaylistStubLinks
+{
+    public FavoriteStubLinks(ILogger<FavoriteStubLinks> log) : base(log, "favorite-stubs.json") { }
 }

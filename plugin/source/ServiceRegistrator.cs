@@ -31,6 +31,7 @@ public class ServiceRegistrator : IPluginServiceRegistrator
         services.AddSingleton<LibraryRegistrar>();
         services.AddSingleton<RecentlyPlayedTracker>();
         services.AddSingleton<PlaylistStubLinks>();
+        services.AddSingleton<FavoriteStubLinks>();
         services.AddSingleton<DiscoveryPlaylistFeed>();
         services.AddSingleton<DiscoveryManager>();
         services.AddSingleton<StreamSessionRegistry>();

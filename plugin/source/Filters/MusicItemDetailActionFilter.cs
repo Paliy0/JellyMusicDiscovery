@@ -38,6 +38,7 @@ public class MusicItemDetailActionFilter : IAsyncActionFilter, IAsyncResultFilte
     private readonly LibraryRegistrar _registrar;
     private readonly RecentlyPlayedTracker _recents;
     private readonly PlaylistStubLinks _playlistLinks;
+    private readonly FavoriteStubLinks _favorites;
     private readonly DiscoveryPlaylistFeed _discoveryFeed;
     private readonly System.Net.Http.IHttpClientFactory _httpFactory;
     private readonly MediaBrowser.Controller.Library.ILibraryManager _libraryManager;
@@ -71,6 +72,7 @@ public class MusicItemDetailActionFilter : IAsyncActionFilter, IAsyncResultFilte
         LibraryRegistrar registrar,
         RecentlyPlayedTracker recents,
         PlaylistStubLinks playlistLinks,
+        FavoriteStubLinks favorites,
         DiscoveryPlaylistFeed discoveryFeed,
         System.Net.Http.IHttpClientFactory httpFactory,
         MediaBrowser.Controller.Library.ILibraryManager libraryManager,
@@ -87,6 +89,7 @@ public class MusicItemDetailActionFilter : IAsyncActionFilter, IAsyncResultFilte
         _registrar = registrar;
         _recents = recents;
         _playlistLinks = playlistLinks;
+        _favorites = favorites;
         _discoveryFeed = discoveryFeed;
         _httpFactory = httpFactory;
         _libraryManager = libraryManager;
@@ -214,6 +217,7 @@ public class MusicItemDetailActionFilter : IAsyncActionFilter, IAsyncResultFilte
                     _log.LogInformation("[mdiscover] favorite tapped (URL, {Method}, stub): {Id} kind={Kind}",
                         ctx.HttpContext.Request.Method, favId, favEntry.Kind);
                     FireLidarrAddIfFavorited(favEntry);
+                    await SetStubFavoriteAsync(ctx.HttpContext, favId, isPost).ConfigureAwait(false);
                     ctx.Result = new ObjectResult(new MediaBrowser.Model.Dto.UserItemDataDto
                     {
                         ItemId = favId,
@@ -261,16 +265,18 @@ public class MusicItemDetailActionFilter : IAsyncActionFilter, IAsyncResultFilte
                 if (_cache.TryGet(udId, out var udEntry) && udEntry is not null)
                 {
                     _log.LogInformation("[mdiscover] UserData update (stub): {Id} kind={Kind} isFavorite={Fav}", udId, udEntry.Kind, udIsFav);
-                    if (udIsFav)
+                    if (udIsFav == true)
                     {
                         FireLidarrAddIfFavorited(udEntry);
                     }
+                    var userId = await RequestUserIdAsync(ctx.HttpContext).ConfigureAwait(false);
+                    if (udIsFav is bool fav) SetStubFavorite(userId, udId, fav);
                     // Short-circuit for stub items — Jellyfin's SaveUserData
                     // would throw "Invalid item id" otherwise.
                     ctx.Result = new ObjectResult(new MediaBrowser.Model.Dto.UserItemDataDto
                     {
                         ItemId = udId,
-                        IsFavorite = udIsFav,
+                        IsFavorite = _favorites.GetLinks(userId).Contains(udId),
                         Played = false,
                         Key = udId.ToString("N"),
                     });
@@ -278,7 +284,7 @@ public class MusicItemDetailActionFilter : IAsyncActionFilter, IAsyncResultFilte
                 }
 
                 // Real Jellyfin item with IsFavorite=true → fire Lidarr.
-                if (udIsFav && TryFireLidarrFromLibraryItem(udId))
+                if (udIsFav == true && TryFireLidarrFromLibraryItem(udId))
                 {
                     // Let Jellyfin save user data normally.
                 }
@@ -612,9 +618,91 @@ public class MusicItemDetailActionFilter : IAsyncActionFilter, IAsyncResultFilte
                 _log.LogInformation("[mdiscover] playlist-items result filter fire: {Path}", path);
                 AugmentPlaylistItems(ctx, path);
             }
+            await ApplyStubFavoritesAsync(ctx, path).ConfigureAwait(false);
         }
         catch (Exception ex) { _log.LogWarning(ex, "[mdiscover] playlist-items result filter error"); }
         await next().ConfigureAwait(false);
+    }
+
+    // --- Favorites on stub tracks ---
+    // Jellyfin can't save UserData for an id with no BaseItems row, so the favorite
+    // lives in FavoriteStubLinks and is put back into responses here, the same way
+    // AugmentPlaylistItems puts playlist stubs back.
+
+    /// <summary>The user making this request, from their token (never the URL: we skip
+    /// Jellyfin's own check that a user may only touch their own data).</summary>
+    private async Task<Guid> RequestUserIdAsync(HttpContext http)
+        => (await _authContext.GetAuthorizationInfo(http.Request).ConfigureAwait(false))?.UserId ?? Guid.Empty;
+
+    private async Task SetStubFavoriteAsync(HttpContext http, Guid stubId, bool favorite)
+        => SetStubFavorite(await RequestUserIdAsync(http).ConfigureAwait(false), stubId, favorite);
+
+    private void SetStubFavorite(Guid userId, Guid stubId, bool favorite)
+    {
+        if (userId == Guid.Empty) return;
+        if (favorite) _favorites.AddLink(userId, stubId);
+        else _favorites.RemoveLink(userId, stubId);
+        _log.LogInformation("[mdiscover] stub favorite {State}: {Id} user={User}", favorite ? "set" : "cleared", stubId, userId);
+    }
+
+    /// <summary>
+    /// Marks this user's favorite stubs as favorites in whatever items the response
+    /// carries, and adds them to favorite-song queries (Filters=IsFavorite or
+    /// IsFavorite=true, with IncludeItemTypes naming Audio).
+    /// </summary>
+    private async Task ApplyStubFavoritesAsync(ResultExecutingContext ctx, string path)
+    {
+        if (ctx.Result is not ObjectResult or) return;
+        var http = ctx.HttpContext;
+        var q = http.Request.Query;
+        var listsFavoriteSongs = or.Value is QueryResult<BaseItemDto>
+            && HttpMethods.IsGet(http.Request.Method)
+            && path.TrimEnd('/').EndsWith("/Items", StringComparison.OrdinalIgnoreCase)
+            && path.IndexOf("/Playlists/", StringComparison.OrdinalIgnoreCase) < 0
+            && (q["filters"].ToString().Contains("IsFavorite", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(q["isFavorite"].ToString(), "true", StringComparison.OrdinalIgnoreCase))
+            && ExtractIncludeItemTypes(http).Contains("Audio")
+            && string.IsNullOrEmpty(q["searchTerm"].ToString())
+            // ponytail: stubs go on the first page only, after Jellyfin's own; sort and page
+            // them with the rest if clients ever page through favorite songs.
+            && (!int.TryParse(q["startIndex"].ToString(), out var start) || start == 0);
+
+        IEnumerable<BaseItemDto> items = or.Value switch
+        {
+            BaseItemDto d => new[] { d },
+            QueryResult<BaseItemDto> r => r.Items,
+            IEnumerable<BaseItemDto> e => e,
+            _ => Array.Empty<BaseItemDto>(),
+        };
+        var stubs = items.Where(i => _cache.TryGet(i.Id, out var e) && e is not null).ToList();
+        if (stubs.Count == 0 && !listsFavoriteSongs) return;
+
+        var favs = _favorites.GetLinks(await RequestUserIdAsync(http).ConfigureAwait(false));
+        if (favs.Count == 0) return;
+        var favSet = favs.ToHashSet();
+
+        foreach (var dto in stubs)
+        {
+            dto.UserData ??= new UserItemDataDto { ItemId = dto.Id, Key = dto.Id.ToString("N") };
+            dto.UserData.IsFavorite = favSet.Contains(dto.Id);
+        }
+
+        if (!listsFavoriteSongs) return;
+        var qr = (QueryResult<BaseItemDto>)or.Value!;
+        var have = qr.Items.Select(i => i.Id).ToHashSet();
+        var add = new List<BaseItemDto>();
+        foreach (var id in favs)
+        {
+            if (have.Contains(id) || !_cache.TryGet(id, out var e) || e is not { Kind: "track" }) continue;
+            _registrar.RegisterStubTrack(id, e);
+            var dto = BuildDtoFromCache(id, e);
+            dto.UserData = new UserItemDataDto { ItemId = id, Key = id.ToString("N"), IsFavorite = true };
+            add.Add(dto);
+        }
+        if (add.Count == 0) return;
+        qr.Items = qr.Items.Concat(add).ToArray();
+        qr.TotalRecordCount += add.Count;
+        _log.LogInformation("[mdiscover] favorite songs: added {N} stub tracks", add.Count);
     }
 
     private void AugmentPlaylistItems(ResultExecutingContext ctx, string path)
@@ -1253,10 +1341,10 @@ public class MusicItemDetailActionFilter : IAsyncActionFilter, IAsyncResultFilte
     /// at the action's bound arguments via reflection, looking for any object
     /// with an `IsFavorite` property set to true.
     /// </summary>
-    private bool IsUserDataUpdateRoute(ActionExecutingContext ctx, out Guid itemId, out bool isFavorite)
+    private bool IsUserDataUpdateRoute(ActionExecutingContext ctx, out Guid itemId, out bool? isFavorite)
     {
         itemId = default;
-        isFavorite = false;
+        isFavorite = null;
         if (!HttpMethods.IsPost(ctx.HttpContext.Request.Method)) return false;
         var path = ctx.HttpContext.Request.Path.Value ?? string.Empty;
         if (path.IndexOf("/UserData", StringComparison.OrdinalIgnoreCase) < 0) return false;
@@ -1285,7 +1373,7 @@ public class MusicItemDetailActionFilter : IAsyncActionFilter, IAsyncResultFilte
         }
         // Couldn't find IsFavorite — still return true so we short-circuit
         // (item exists in our cache; we just don't know whether it's favorite/unfavorite).
-        // The caller treats `isFavorite=false` as "no Lidarr fire, just return DTO".
+        // The caller treats `isFavorite=null` as "leave the favorite alone, just return DTO".
         return true;
     }
 
