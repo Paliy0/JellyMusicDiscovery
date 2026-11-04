@@ -611,12 +611,20 @@ public class MusicItemDetailActionFilter : IAsyncActionFilter, IAsyncResultFilte
         try
         {
             var path = ctx.HttpContext.Request.Path.Value ?? string.Empty;
+            // The playlist page uses /Playlists/{id}/Items; its Play/Shuffle buttons use
+            // /Users/{uid}/Items?ParentId={id} (or /Items?ParentId=), so cover both.
             if (HttpMethods.IsGet(ctx.HttpContext.Request.Method)
-                && path.IndexOf("/Playlists/", StringComparison.OrdinalIgnoreCase) >= 0
-                && path.EndsWith("/Items", StringComparison.OrdinalIgnoreCase))
+                && path.TrimEnd('/').EndsWith("/Items", StringComparison.OrdinalIgnoreCase))
             {
-                _log.LogInformation("[mdiscover] playlist-items result filter fire: {Path}", path);
-                AugmentPlaylistItems(ctx, path);
+                if (path.IndexOf("/Playlists/", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    _log.LogInformation("[mdiscover] playlist-items result filter fire: {Path}", path);
+                    if (TryGuidAfterSegment(path, "/Playlists/", out var playlistId)) AugmentPlaylistItems(ctx, playlistId);
+                }
+                else if (Guid.TryParse(ctx.HttpContext.Request.Query["parentId"].ToString(), out var parentId))
+                {
+                    AugmentPlaylistItems(ctx, parentId);   // no-op unless parentId is a playlist with stub links
+                }
             }
             await ApplyStubFavoritesAsync(ctx, path).ConfigureAwait(false);
         }
@@ -705,10 +713,11 @@ public class MusicItemDetailActionFilter : IAsyncActionFilter, IAsyncResultFilte
         _log.LogInformation("[mdiscover] favorite songs: added {N} stub tracks", add.Count);
     }
 
-    private void AugmentPlaylistItems(ResultExecutingContext ctx, string path)
+    private void AugmentPlaylistItems(ResultExecutingContext ctx, Guid playlistId)
     {
         if (ctx.Result is not ObjectResult or || or.Value is not QueryResult<BaseItemDto> qr) return;
-        if (!TryGuidAfterSegment(path, "/Playlists/", out var playlistId)) return;
+        // ponytail: stubs are appended on every page; only matters if a client pages a stub playlist
+        if (int.TryParse(ctx.HttpContext.Request.Query["startIndex"].ToString(), out var start) && start > 0) return;
 
         // Walk our own per-playlist stub links — survives restart, doesn't
         // depend on Jellyfin's path-based resolution (which can't find our
