@@ -331,39 +331,20 @@ public class MusicItemDetailActionFilter : IAsyncActionFilter, IAsyncResultFilte
             if (IsAudioStreamRoute(ctx) && TryExtractItemIdFromPath(ctx, out var aId)
                 && _cache.TryGet(aId, out var aEntry) && aEntry is { Kind: "track" })
             {
-                // (radio) Internet radio station — short-circuit straight
-                // to the upstream stream with a 302. Bypasses the YT proxy
-                // entirely, so radio works even without YtMusicStreamServerUrl
-                // configured.
-                //
-                // Honour the same /universal contract the YT path does:
-                // when the web client hits /Audio/{id}/universal without
-                // EnableRedirection=true, it expects audio BYTES, not a
-                // 302. We bounce to /main.mp3 first; on the next call
-                // (which lands in this same branch) we 302 to the upstream.
+                // (radio) Internet radio station: proxy the live stream through
+                // Jellyfin, so it works without YtMusicStreamServerUrl, with no
+                // CORS or mixed-content limits from the station's own server.
+                // (This used to bounce /universal to /Audio/{id}/main.mp3, which
+                // is no Jellyfin route: a 404 before any filter could run.)
                 if (!string.IsNullOrEmpty(aEntry.RadioStreamUrl))
                 {
-                    var rawPath = ctx.HttpContext.Request.Path.Value ?? string.Empty;
-                    bool isUniversal = rawPath.IndexOf("/universal", StringComparison.OrdinalIgnoreCase) > 0;
-                    if (isUniversal)
-                    {
-                        var redirTarget = $"/Audio/{aId:N}/main.mp3";
-                        if (ctx.HttpContext.Request.Query.TryGetValue("ApiKey", out var rak)
-                            || ctx.HttpContext.Request.Query.TryGetValue("api_key", out rak))
-                        {
-                            redirTarget += $"?api_key={Uri.EscapeDataString(rak.ToString())}";
-                        }
-                        _log.LogInformation("[mdiscover] /Audio radio universal-bounce: {Id} → {Target}", aId, redirTarget);
-                        ctx.Result = new RedirectResult(redirTarget, permanent: false);
-                        return;
-                    }
-
-                    _log.LogInformation("[mdiscover] /Audio radio redirect: {Id} '{Name}' → {Url}",
+                    _log.LogInformation("[mdiscover] /Audio radio proxy: {Id} '{Name}' ← {Url}",
                         aId, aEntry.TrackTitle, aEntry.RadioStreamUrl);
                     // Same session-nudge pattern as the YT path so clients
                     // refresh their now-playing UI when starting a station.
                     _ = NudgeSessionPlaybackStartAsync(ctx.HttpContext, aId, aEntry);
-                    ctx.Result = new RedirectResult(aEntry.RadioStreamUrl!, permanent: false);
+                    await ProxyRadioAsync(ctx.HttpContext, aEntry.RadioStreamUrl!).ConfigureAwait(false);
+                    ctx.Result = new EmptyResult();
                     return;
                 }
 
@@ -427,8 +408,12 @@ public class MusicItemDetailActionFilter : IAsyncActionFilter, IAsyncResultFilte
             // our synthetic playlists → return the curated track list.
             // Distinct from the user-playlist linkage path because the
             // children come from the DiscoveryPlaylistFeed snapshot, not
-            // _playlistLinks.
-            if (TryExtractDiscoveryPlaylistChildrenId(ctx, out var dpcId))
+            // _playlistLinks. The Play/Shuffle buttons ask for the same list as
+            // /Users/{uid}/Items?ParentId={stubId}, which core would reject with
+            // "Invalid parent id" (no such BaseItem), so answer that here too.
+            if (TryExtractDiscoveryPlaylistChildrenId(ctx, out var dpcId)
+                || (ctx.HttpContext.Request.Path.Value?.TrimEnd('/').EndsWith("/Items", StringComparison.OrdinalIgnoreCase) == true
+                    && TryExtractParentIdFromQuery(ctx.HttpContext, out dpcId)))
             {
                 var dp = _discoveryFeed.Get(dpcId);
                 if (dp is not null)
@@ -1802,6 +1787,70 @@ public class MusicItemDetailActionFilter : IAsyncActionFilter, IAsyncResultFilte
     /// to advance. That's why Finer's now-playing card gets stuck on the
     /// previous track and the elapsed counter overruns the runtime.
     /// </summary>
+    /// <summary>
+    /// Stream a live radio station to the client. Differs from ProxyAudioAsync because
+    /// live streams have no length and can't seek (no Range, Accept-Ranges: none), many
+    /// stations reject HEAD with 400/405 (answered here instead), and the User-Agent matters:
+    /// a bare "Mozilla/5.0" got 403/401 from SomaFM and zeno.fm, and Shoutcast's HTML status
+    /// page. Redirects are followed by hand since .NET won't go from https to http.
+    /// </summary>
+    private async Task ProxyRadioAsync(HttpContext httpCtx, string stationUrl)
+    {
+        var res = httpCtx.Response;
+        res.Headers["Accept-Ranges"] = "none";
+        if (HttpMethods.IsHead(httpCtx.Request.Method))
+        {
+            res.StatusCode = StatusCodes.Status200OK;
+            res.ContentType = "audio/mpeg";
+            return;
+        }
+
+        try
+        {
+            using var http = _httpFactory.CreateClient();
+            http.Timeout = Timeout.InfiniteTimeSpan; // the stream never ends
+
+            // Time limit for the station to answer only: with ResponseHeadersRead this
+            // token stops applying once headers arrive, so it can't cut the stream off.
+            using var connect = CancellationTokenSource.CreateLinkedTokenSource(httpCtx.RequestAborted);
+            connect.CancelAfter(TimeSpan.FromSeconds(15));
+            var target = new Uri(stationUrl);
+            System.Net.Http.HttpResponseMessage response;
+            for (var hops = 0; ; hops++)
+            {
+                using var req = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, target);
+                req.Headers.TryAddWithoutValidation("User-Agent", "Jellyfin");
+                response = await http.SendAsync(req, System.Net.Http.HttpCompletionOption.ResponseHeadersRead, connect.Token).ConfigureAwait(false);
+                if ((int)response.StatusCode is < 300 or >= 400 || response.Headers.Location is null || hops == 5) break;
+                target = new Uri(target, response.Headers.Location);
+                response.Dispose();
+            }
+            using var upstream = response;
+
+            var type = upstream.Content.Headers.ContentType?.MediaType;
+            // ponytail: HLS and web pages can't play as one audio stream, so they fail cleanly.
+            // HLS would need a segment-aware proxy (or ffmpeg), if those stations ever matter.
+            if (!upstream.IsSuccessStatusCode
+                || (type is not null && (type.Contains("mpegurl", StringComparison.OrdinalIgnoreCase) || type.StartsWith("text/", StringComparison.OrdinalIgnoreCase))))
+            {
+                _log.LogWarning("[mdiscover] radio station unplayable: {Status} {Type} {Url}", (int)upstream.StatusCode, type, stationUrl);
+                res.StatusCode = StatusCodes.Status502BadGateway;
+                return;
+            }
+
+            res.StatusCode = StatusCodes.Status200OK;
+            if (type is not null) res.ContentType = type;
+            await using var stream = await upstream.Content.ReadAsStreamAsync(httpCtx.RequestAborted).ConfigureAwait(false);
+            await stream.CopyToAsync(res.Body, httpCtx.RequestAborted).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (httpCtx.RequestAborted.IsCancellationRequested) { /* client left */ }
+        catch (Exception ex)
+        {
+            _log.LogWarning(ex, "[mdiscover] radio stream failed: {Url}", stationUrl);
+            if (!res.HasStarted) res.StatusCode = StatusCodes.Status502BadGateway;
+        }
+    }
+
     private async Task ProxyAudioAsync(HttpContext httpCtx, string upstreamUrl)
     {
         try
@@ -1916,7 +1965,6 @@ public class MusicItemDetailActionFilter : IAsyncActionFilter, IAsyncResultFilte
         //   /Audio/{id}/universal       (initial discovery)
         //   /Audio/{id}/stream          (legacy direct stream)
         //   /Audio/{id}/stream.{ext}    (stream with extension hint)
-        //   /Audio/{id}/main.{ext}      (direct-play redirect target)
         //   /Audio/{id}/master.m3u8     (HLS playlist)
         //   /Audio/{id}/hls1/...        (HLS segments)
         // We proxy all of them through ytmusic-stream-server (which serves

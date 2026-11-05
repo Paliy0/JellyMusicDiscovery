@@ -557,6 +557,8 @@ public class DiscoveryPlaylistFeed
         // to `url` if missing (shouldn't happen for hidebroken=true).
         var stream = !string.IsNullOrEmpty(s.UrlResolved) ? s.UrlResolved : s.Url;
         if (string.IsNullOrEmpty(stream)) return null;
+        // HLS playlists can't play through the /Audio radio proxy, so don't list them.
+        if (stream.Contains(".m3u8", StringComparison.OrdinalIgnoreCase)) return null;
 
         var stubId = DiscoveryManager.StubGuid("radio-station", s.StationUuid);
         // Build a friendly artist line — country + first tag if we have
