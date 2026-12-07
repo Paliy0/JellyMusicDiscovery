@@ -4,8 +4,13 @@ services:
     image: ytmusic-stream-server:latest
     container_name: ytmusic-stream-server
     restart: unless-stopped
+    env_file:   # SPOTIFY_CLIENT_ID / SPOTIFY_CLIENT_SECRET for playlist import (optional)
+      - path: .env
+        required: false
     ports:
       - "8077:8077"
     volumes:
       # Bind app.py so we can iterate without rebuilding the image.
       - ./app.py:/app/app.py:ro
+      # cookies/cookies.txt = YouTube login for age-restricted tracks (rw: yt-dlp saves rotated cookies)
+      - ./cookies:/app/cookies

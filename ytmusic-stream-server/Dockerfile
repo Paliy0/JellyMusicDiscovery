@@ -11,7 +11,9 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 # Always use the very latest yt-dlp at build time (YouTube breaks constantly).
-RUN pip install --no-cache-dir -U --pre yt-dlp
+# yt-dlp[default] pulls yt-dlp-ejs (challenge solver); deno is the JS runtime it needs.
+# Without them only the non-JS client works, and it refuses age-restricted videos.
+RUN pip install --no-cache-dir -U --pre "yt-dlp[default]" deno
 
 COPY app.py .
 

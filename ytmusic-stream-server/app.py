@@ -97,7 +97,44 @@ YDL_VIDEO_OPTS = {
     "noplaylist": True,
 }
 
-_url_cache: dict[str, tuple[float, str]] = {}
+# YouTube login (Netscape cookies.txt) so age-restricted tracks resolve. yt-dlp writes
+# rotated cookies back into this file, so the directory is mounted read-write.
+# Read at startup: restart the container after adding or replacing it.
+# Audio tries YDL_OPTS first: no cookies, no JS runtime (~1s). Only if that fails
+# (age-restricted, or YouTube changes) does it use YDL_OPTS_FULL: cookies + deno
+# challenge solving (~4.5s).
+COOKIES = "/app/cookies/cookies.txt"
+YDL_OPTS_FULL = dict(YDL_OPTS)
+YDL_OPTS["js_runtimes"] = {}
+if os.path.isfile(COOKIES):
+    YDL_OPTS_FULL["cookiefile"] = YDL_VIDEO_OPTS["cookiefile"] = COOKIES
+
+# In-memory caches below are {key: (expires_at, value)}, written only through _put,
+# which evicts expired entries and caps the size, so none of them grow forever.
+# ponytail: O(n) sweep per insert, fine at CACHE_CAP; switch to a heap if it ever grows a lot.
+CACHE_CAP = 2000
+
+def _put(cache: dict, key, value, expires_at: float) -> None:
+    now = time.time()
+    cache.pop(key, None)              # re-insert at the end = most recently used
+    cache[key] = (expires_at, value)
+    for k in [k for k, (exp, _) in cache.items() if exp <= now]:
+        del cache[k]
+    while len(cache) > CACHE_CAP:     # dicts keep insertion order: oldest first
+        del cache[next(iter(cache))]
+
+def _get(cache: dict, key, min_left: float = 0):
+    hit = cache.get(key)
+    return hit[1] if hit and hit[0] > time.time() + min_left else None
+
+_url_cache: dict[str, tuple[float, str]] = {}      # videoId -> signed audio URL, until it expires
+# videoIds YouTube refused with "Sign in to confirm..." (age gate): skip them for an
+# hour so every play doesn't burn a ~5s yt-dlp call before falling back.
+_signin_fail: dict[str, tuple[float, bool]] = {}
+# (artist, title) -> best_match result. Saves the YT Music search (~0.4s) that every
+# HEAD and GET would otherwise repeat; 7 days so removed/replaced uploads get re-searched.
+_match_cache: dict[tuple[str, str], tuple[float, dict]] = {}
+MATCH_TTL = 7 * 86400
 # Note: video URLs aren't cached in-memory anymore — we cache the muxed
 # MP4 file on disk instead, which gives both URL persistence and fast
 # subsequent plays in one mechanism.
@@ -119,26 +156,40 @@ def get_audio_url(video_id: str, force: bool = False) -> Optional[str]:
     """Resolve a YouTube videoId to a direct audio stream URL via yt-dlp."""
     now = time.time()
     if not force:
-        cached = _url_cache.get(video_id)
         # Cache hit only if the URL still has a comfortable lifetime.
         # YouTube signed URLs are ~6h but they can be invalidated earlier; we
         # honor the embedded expire and pad 5 minutes for clock skew.
-        if cached and cached[0] > now + 300:
-            return cached[1]
+        cached = _get(_url_cache, video_id, min_left=300)
+        if cached:
+            return cached
+        if _get(_signin_fail, video_id):
+            return None
     url = f"https://music.youtube.com/watch?v={video_id}"
-    try:
-        with yt_dlp.YoutubeDL(YDL_OPTS) as ydl:
-            info = ydl.extract_info(url, download=False)
-        audio_url = info.get("url") if info else None
-        if not audio_url and info and info.get("requested_formats"):
-            audio_url = info["requested_formats"][0].get("url")
-        if audio_url:
-            expire = _expire_from_yt_url(audio_url) or (int(now) + 60 * 30)
-            _url_cache[video_id] = (expire, audio_url)
-        return audio_url
-    except Exception as ex:
-        log.warning("yt-dlp failed for %s: %s", video_id, ex)
-        return None
+    ex = None
+    for opts in (YDL_OPTS, YDL_OPTS_FULL):   # fast first, full only on failure
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+            audio_url = info.get("url") if info else None
+            if not audio_url and info and info.get("requested_formats"):
+                audio_url = info["requested_formats"][0].get("url")
+            if audio_url:
+                expire = _expire_from_yt_url(audio_url) or (int(now) + 60 * 30)
+                _put(_url_cache, video_id, audio_url, expire)
+                return audio_url
+        except Exception as e:
+            ex = e
+    log.warning("yt-dlp failed for %s: %s", video_id, ex)
+    # judged on the FULL (cookies) attempt's error:
+    # logged out (no/expired cookies): "Sign in to confirm your age"
+    # logged in but account not age-verified: "Sorry, this content is age-restricted"
+    if ex and ("Sign in to confirm" in str(ex) or "age-restricted" in str(ex)):
+        _put(_signin_fail, video_id, True, now + 3600)
+        log.warning("AGE-RESTRICTED %s: %s", video_id,
+                    "no cookies.txt mounted" if "cookiefile" not in YDL_OPTS_FULL
+                    else "account in cookies.txt is not age-verified" if "age-restricted" in str(ex)
+                    else "YouTube cookies have EXPIRED, re-export cookies.txt")
+    return None
 
 
 def get_video_urls(video_id: str) -> Optional[tuple[str, Optional[str]]]:
@@ -219,6 +270,19 @@ def find_artist_videos(artist: str, limit: int = 20) -> list:
 
 
 def best_match(artist: str, title: str) -> Optional[dict]:
+    """_search_best_match, cached for MATCH_TTL. Misses (None) aren't cached, so a
+    failed or empty search is retried next time. Returns a copy: callers edit it."""
+    key = (artist.strip().lower(), title.strip().lower())
+    hit = _get(_match_cache, key)
+    if hit is None:
+        hit = _search_best_match(artist, title)
+        if hit is None:
+            return None
+        _put(_match_cache, key, hit, time.time() + MATCH_TTL)
+    return dict(hit)
+
+
+def _search_best_match(artist: str, title: str) -> Optional[dict]:
     """Search YT Music for `artist - title` and pick the best song result."""
     if not title:
         return None
@@ -245,10 +309,20 @@ def best_match(artist: str, title: str) -> Optional[dict]:
             elif artist_l and artist_l in an: s += 15
         return s
 
+    def same_song(r: dict) -> bool:
+        rt = (r.get("title") or "").lower()
+        names = [(a.get("name") or "").lower() for a in r.get("artists") or []]
+        if not artist_l:
+            return rt == title_l
+        return title_l in rt and any(artist_l in n or n in artist_l for n in names if n)
+
     results.sort(key=score, reverse=True)
     top = results[0]
     return {
         "videoId": top.get("videoId"),
+        # other uploads of the same song (clean edit, re-upload), tried if the top
+        # one can't be streamed (age-restricted without cookies)
+        "alternates": [r["videoId"] for r in results[1:] if r.get("videoId") and same_song(r)],
         "title": top.get("title"),
         "artist": ", ".join(a.get("name") for a in (top.get("artists") or []) if a.get("name")),
         "durationSeconds": top.get("duration_seconds"),
@@ -457,6 +531,25 @@ async def _passthrough_audio(audio_url: str, request: Request):
 
 CACHE_DIR = "/tmp/ytmusic-cache"
 os.makedirs(CACHE_DIR, exist_ok=True)
+DISK_CACHE_DAYS = 7
+
+
+def _prune_disk_cache() -> None:
+    """Delete cached files not played for DISK_CACHE_DAYS (mtime is bumped on every
+    hit), and leftover .part files from interrupted transcodes after a day."""
+    now = time.time()
+    for name in os.listdir(CACHE_DIR):
+        path = os.path.join(CACHE_DIR, name)
+        try:
+            age = now - os.path.getmtime(path)
+            if age > (86400 if name.endswith(".part") else DISK_CACHE_DAYS * 86400):
+                os.remove(path)
+                log.info("disk cache: removed %s (unused %.0f days)", name, age / 86400)
+        except OSError:
+            pass   # another worker removed it first
+
+
+_prune_disk_cache()   # also at startup, for files left from before a restart
 
 
 def _cache_path_for(audio_url: str) -> str:
@@ -532,11 +625,13 @@ async def _proxy_audio(audio_url: str, request: Request):
 
     if not os.path.exists(cache_file):
         log.info("cache miss, transcoding to %s", cache_file)
+        _prune_disk_cache()
         ok = await _transcode_to_file(audio_url, cache_file)
         if not ok or not os.path.exists(cache_file):
             raise HTTPException(status_code=502, detail="Transcode failed.")
     else:
         log.debug("cache hit %s", cache_file)
+        os.utime(cache_file)   # mtime = last play, so _prune_disk_cache keeps tracks in use
 
     # FastAPI's FileResponse handles Range requests, sets Content-Length,
     # Accept-Ranges, and Last-Modified for us. Browsers/native clients see
@@ -550,6 +645,9 @@ async def stream(request: Request, artist: str = Query(""), title: str = Query(.
     match = best_match(artist, title)
     if not match or not match.get("videoId"):
         raise HTTPException(status_code=404, detail="No YT Music match.")
+    # first candidate yt-dlp can resolve; resolved URLs are cached, so the proxy reuses it
+    match["videoId"] = next((v for v in [match["videoId"]] + match["alternates"] if get_audio_url(v)),
+                            match["videoId"])
     if raw:
         # _passthrough_audio answers HEAD itself with the real headers.
         return await _proxy_audio_with_retry(match["videoId"], request, raw=True)
@@ -939,3 +1037,299 @@ async def discover_playlists(refresh: bool = Query(False)):
         _discover_cache["sections"] = snap["sections"]
         _discover_cache["expires"] = now + _DISCOVER_TTL_SEC
     return {"sections": _discover_cache["sections"]}
+
+
+# =====================================================================
+# SoundCloud — a third source for the slskd guest portal (CT 101 :8083).
+# Additive: nothing above uses these, and the Jellyfin plugin never calls them.
+#
+#   GET /sc/search?q=&limit=   -> {tracks:[{id,title,artist,durationSeconds,thumbnail}]}
+#   GET /sc/stream/{trackId}   -> MP3 (cached on disk like /stream, same pruning)
+#
+# SoundCloud serves HLS AAC 160k now (no progressive MP3), so this transcodes
+# to MP3 192k like the YouTube path; the portal adds ID3 tags + cover on top.
+# Go+ tracks give non-subscribers only a 30 s preview — yt-dlp marks those
+# formats "_preview", and we refuse them rather than serve a clip.
+# =====================================================================
+SC_OPTS = {"quiet": True, "no_warnings": True, "skip_download": True}
+
+
+def _sc_thumb(entry: dict) -> Optional[str]:
+    thumbs = entry.get("thumbnails") or []
+    for t in thumbs:
+        if t.get("id") == "t500x500":
+            return t.get("url")
+    return thumbs[-1].get("url") if thumbs else None
+
+
+@app.get("/sc/search")
+def sc_search(q: str = Query(..., min_length=1), limit: int = Query(20, ge=1, le=30)):
+    try:
+        with yt_dlp.YoutubeDL({**SC_OPTS, "extract_flat": "in_playlist"}) as ydl:
+            res = ydl.extract_info(f"scsearch{limit}:{q}", download=False)
+    except Exception as ex:
+        log.warning("soundcloud search failed for %r: %s", q, ex)
+        raise HTTPException(status_code=502, detail="soundcloud search failed")
+    tracks = []
+    for e in (res or {}).get("entries") or []:
+        tid = str((e or {}).get("id") or "")
+        if not tid.isdigit():
+            continue
+        dur = e.get("duration")
+        tracks.append({
+            "id": tid,
+            "title": e.get("title"),
+            "artist": e.get("uploader"),
+            "durationSeconds": int(dur) if dur else None,
+            "thumbnail": _sc_thumb(e),
+        })
+    return {"tracks": tracks}
+
+
+def _sc_audio_url(track_id: str) -> str:
+    with yt_dlp.YoutubeDL({**SC_OPTS, "format": "bestaudio"}) as ydl:
+        info = ydl.extract_info(f"https://api.soundcloud.com/tracks/{track_id}", download=False)
+    fmt = (info or {}).get("format_id") or ""
+    if "preview" in fmt:
+        raise HTTPException(status_code=403, detail="SoundCloud Go+ track: only a 30-second preview is available")
+    url = (info or {}).get("url")
+    if not url:
+        raise HTTPException(status_code=502, detail="yt-dlp could not resolve the SoundCloud stream")
+    return url
+
+
+@app.get("/sc/stream/{track_id}")
+async def sc_stream(track_id: str):
+    """MP3 for one SoundCloud track. Cached: served as a file. Uncached: ffmpeg's
+    output is streamed to the client AND written to the cache as it goes, so a
+    72-minute DJ set starts in ~1 s instead of after a full transcode (which
+    ran past NPM's 60 s proxy timeout). Only the portal calls this, and it
+    doesn't need Content-Length, unlike the Jellyfin clients on /stream."""
+    if not track_id.isdigit():
+        raise HTTPException(status_code=404, detail="not a SoundCloud track id")
+    cache_file = os.path.join(CACHE_DIR, f"sc-{track_id}.mp3")
+    from fastapi.responses import FileResponse
+    if os.path.exists(cache_file):
+        os.utime(cache_file)  # keep it out of the 7-day prune while it's in use
+        return FileResponse(cache_file, media_type="audio/mpeg")
+    try:
+        url = await asyncio.to_thread(_sc_audio_url, track_id)
+    except HTTPException:
+        raise
+    except Exception as ex:
+        log.warning("soundcloud resolve failed for %s: %s", track_id, ex)
+        raise HTTPException(status_code=502, detail="SoundCloud stream unavailable")
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-i", url, "-vn",
+        "-c:a", "libmp3lame", "-b:a", "192k", "-f", "mp3", "pipe:1",
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+    )
+    first = await proc.stdout.read(65536)
+    if not first:
+        await proc.wait()
+        raise HTTPException(status_code=502, detail="Transcode failed.")
+
+    async def body():
+        # Per-request temp name: two guests fetching the same set don't share
+        # a .part. Only a complete, clean ffmpeg run becomes the cache file;
+        # a client that leaves mid-set kills ffmpeg and leaves nothing behind.
+        tmp = f"{cache_file}.{id(proc)}.part"
+        ok = False
+        try:
+            with open(tmp, "wb") as fh:
+                chunk = first
+                while chunk:
+                    fh.write(chunk)
+                    yield chunk
+                    chunk = await proc.stdout.read(65536)
+            ok = await proc.wait() == 0
+        finally:
+            # Synchronous work first: when the client leaves, this runs under
+            # cancellation and the first await raises again, so anything after
+            # an await here would never happen (that left orphan .part files).
+            if proc.returncode is None:
+                proc.kill()
+            try:
+                if ok:
+                    os.replace(tmp, cache_file)
+                else:
+                    os.remove(tmp)
+            except OSError:
+                pass
+            try:
+                await proc.wait()  # reap; may be cancelled, which is fine now
+            except BaseException:
+                pass
+
+    return StreamingResponse(body(), media_type="audio/mpeg")
+
+
+# =====================================================================
+# Playlist import — for the slskd guest portal. Additive, like /sc/*.
+#
+#   GET /playlist?url=  -> {name, source, tracks:[{artist,title,album}]}
+#
+# Spotify and Apple Music are read from their public web pages (no API keys):
+# Spotify's embed page carries the track list in __NEXT_DATA__, Apple's
+# playlist page in serialized-server-data. Both are undocumented page shapes,
+# so a parse failure is a 502 that names the source, never an empty list.
+# YouTube / YouTube Music go through ytmusicapi; SoundCloud sets through yt-dlp.
+# Spotify's embed lists at most ~100 tracks; the Web API path below has no cap.
+# =====================================================================
+import re as _re
+import json as _json
+import urllib.parse as _up
+import httpx as _httpx
+
+_PAGE_UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131 Safari/537.36"}
+PLAYLIST_MAX = 300
+
+
+def _page_json(url: str, script_id: str) -> dict:
+    r = _httpx.get(url, headers=_PAGE_UA, timeout=20, follow_redirects=True)
+    r.raise_for_status()
+    m = _re.search(r'<script[^>]*id="' + script_id + r'"[^>]*>(.*?)</script>', r.text, _re.S)
+    if not m:
+        raise ValueError(f"no {script_id} on the page")
+    return _json.loads(m.group(1))
+
+
+# Spotify Web API (client credentials) when SPOTIFY_CLIENT_ID/SECRET are set:
+# no 100-track cap. Spotify blocks client-credentials apps from its own
+# editorial/algorithmic playlists (ids starting 37i9dQZF, since Nov 2024), so
+# any API failure falls back to the embed page below rather than failing.
+_SP_ID, _SP_SECRET = os.environ.get("SPOTIFY_CLIENT_ID", ""), os.environ.get("SPOTIFY_CLIENT_SECRET", "")
+_sp_token: dict = {"value": "", "expires": 0.0}
+
+
+def _sp_get(path: str, params: Optional[dict] = None) -> dict:
+    if time.time() > _sp_token["expires"] - 60:
+        r = _httpx.post("https://accounts.spotify.com/api/token", data={"grant_type": "client_credentials"},
+                        auth=(_SP_ID, _SP_SECRET), timeout=15)
+        r.raise_for_status()
+        tok = r.json()
+        _sp_token["value"], _sp_token["expires"] = tok["access_token"], time.time() + tok.get("expires_in", 3600)
+    r = _httpx.get("https://api.spotify.com/v1" + path, params=params,
+                   headers={"Authorization": "Bearer " + _sp_token["value"]}, timeout=20)
+    r.raise_for_status()
+    return r.json()
+
+
+def _spotify_api(kind: str, sid: str) -> dict:
+    meta = _sp_get(f"/{kind}s/{sid}", {"fields": "name"} if kind == "playlist" else None)
+    tracks, offset = [], 0
+    while len(tracks) < PLAYLIST_MAX:
+        page = _sp_get(f"/{kind}s/{sid}/tracks", {"limit": 100 if kind == "playlist" else 50, "offset": offset})
+        items = page.get("items") or []
+        for it in items:
+            t = it.get("track") if kind == "playlist" else it
+            if not t or not t.get("name"):
+                continue  # removed/local tracks come back as null
+            album = meta.get("name") if kind == "album" else (t.get("album") or {}).get("name")
+            tracks.append({"artist": ", ".join(a.get("name", "") for a in t.get("artists") or []),
+                           "title": t["name"], "album": album})
+        if not page.get("next") or not items:
+            break
+        offset += len(items)
+    return {"name": meta.get("name") or "Spotify " + kind, "tracks": tracks}
+
+
+def _spotify(kind: str, sid: str) -> dict:
+    if _SP_ID and _SP_SECRET:
+        try:
+            return _spotify_api(kind, sid)
+        except Exception as ex:
+            log.info("spotify api failed for %s/%s (%s); using the embed page", kind, sid, ex)
+    return _spotify_embed(kind, sid)
+
+
+def _spotify_embed(kind: str, sid: str) -> dict:
+    ent = _page_json(f"https://open.spotify.com/embed/{kind}/{sid}", "__NEXT_DATA__")
+    ent = ent["props"]["pageProps"]["state"]["data"]["entity"]
+    album = ent.get("name") if kind == "album" else None
+    tracks = [{"artist": t.get("subtitle") or "", "title": t.get("title") or "", "album": album}
+              for t in ent.get("trackList") or []]
+    return {"name": ent.get("name") or "Spotify " + kind, "tracks": tracks}
+
+
+def _apple(url: str) -> dict:
+    data = _page_json(url, "serialized-server-data")
+    name, tracks = None, []
+    def walk(o):
+        nonlocal name
+        if isinstance(o, dict):
+            if o.get("itemKind") == "containerDetailHeaderLockup" and o.get("items"):
+                name = name or o["items"][0].get("title")
+            if isinstance(o.get("title"), str) and "artistName" in o and "trackNumber" in o:
+                album = ((o.get("tertiaryLinks") or [{}])[0] or {}).get("title")
+                tracks.append({"artist": o.get("artistName") or "", "title": o["title"], "album": album})
+                return
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+    walk(data)
+    return {"name": name or "Apple Music playlist", "tracks": tracks}
+
+
+def _youtube(list_id: str) -> dict:
+    pl = yt().get_playlist(list_id, limit=PLAYLIST_MAX)
+    tracks = [{"artist": ", ".join(a.get("name") for a in (t.get("artists") or []) if a.get("name")),
+               "title": t.get("title") or "",
+               "album": (t.get("album") or {}).get("name")}
+              for t in pl.get("tracks") or [] if t.get("title")]
+    return {"name": pl.get("title") or "YouTube playlist", "tracks": tracks}
+
+
+def _soundcloud_set(url: str) -> dict:
+    with yt_dlp.YoutubeDL({**SC_OPTS, "extract_flat": "in_playlist"}) as ydl:
+        info = ydl.extract_info(url, download=False)
+    tracks = []
+    for e in (info or {}).get("entries") or []:
+        e = e or {}
+        # Flat set entries carry no title, only the track URL; its slug is close
+        # enough for matching ("memory-signal" -> "memory signal") and costs
+        # nothing, where resolving each track would be ~0.5 s apiece.
+        slug = _up.urlparse(e.get("url") or "").path.rstrip("/").rsplit("/", 1)[-1]
+        slug = _re.sub(r"-\d+$", "", slug)  # SoundCloud's duplicate-slug suffix
+        title = e.get("title") or slug.replace("-", " ").strip()
+        artist = e.get("uploader") or e.get("album_artist") or ""
+        if " - " in title:
+            artist, title = [x.strip() for x in title.split(" - ", 1)]
+        if title:
+            tracks.append({"artist": artist, "title": title, "album": None})
+    return {"name": (info or {}).get("title") or "SoundCloud set", "tracks": tracks}
+
+
+@app.get("/playlist")
+def playlist(url: str = Query(..., min_length=8, max_length=500)):
+    u = _up.urlparse(url.strip())
+    host = (u.hostname or "").lower()
+    try:
+        if host.endswith("spotify.com"):
+            m = _re.search(r"/(playlist|album)/([A-Za-z0-9]+)", u.path)
+            if not m:
+                raise HTTPException(status_code=400, detail="Spotify link must be a playlist or album")
+            out, source = _spotify(m.group(1), m.group(2)), "Spotify"
+        elif host.endswith("music.apple.com"):
+            out, source = _apple(url), "Apple Music"
+        elif host.endswith("youtube.com") or host == "youtu.be":
+            lid = _up.parse_qs(u.query).get("list", [None])[0]
+            if not lid:
+                raise HTTPException(status_code=400, detail="YouTube link has no list= playlist id")
+            out, source = _youtube(lid), "YouTube Music"
+        elif host.endswith("soundcloud.com"):
+            out, source = _soundcloud_set(url), "SoundCloud"
+        else:
+            raise HTTPException(status_code=400, detail="Supported: Spotify, Apple Music, YouTube / YouTube Music, SoundCloud links")
+    except HTTPException:
+        raise
+    except Exception as ex:
+        log.warning("playlist import failed for %s: %s", url, ex)
+        raise HTTPException(status_code=502, detail=f"Couldn't read that {host} page — it may be private, or the site changed")
+    out["tracks"] = [t for t in out["tracks"] if t["title"]][:PLAYLIST_MAX]
+    if not out["tracks"]:
+        raise HTTPException(status_code=502, detail="Found the playlist but no tracks in it — it may be private or empty")
+    out["source"] = source
+    return out
